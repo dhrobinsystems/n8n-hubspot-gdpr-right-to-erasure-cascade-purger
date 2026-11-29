@@ -39,6 +39,8 @@ Handling GDPR Article 17 (Right to Erasure) and CCPA/CPRA deletion requests acro
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](assets/workflow-overview.png)
+
 ### ASCII Execution Flow
 
 ```text
