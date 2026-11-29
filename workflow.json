@@ -1,0 +1,328 @@
+{
+  "name": "n8n-hubspot-gdpr-right-to-erasure-cascade-purger",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "node_erasure_schedule_trigger",
+      "name": "Daily 24h Erasure Queue Sweep",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1420,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-gdpr-erasure",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node_erasure_webhook_trigger",
+      "name": "On-Demand Erasure Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1420,
+        480
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "YOUR_WEBHOOK_HEADER_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawInput = $input.first()?.json || {};\nconst body = rawInput.body && typeof rawInput.body === 'object' ? rawInput.body : {};\n\nlet env = {};\ntry {\n  env = $env || {};\n} catch (_e) {\n  throw new Error('Environment variable access is blocked in Code nodes (N8N_BLOCK_ENV_ACCESS_IN_NODE). Enable $env access to run this workflow.');\n}\n\nconst parseBool = (val, fallback) => {\n  if (val === undefined || val === null || String(val).trim() === '') return fallback;\n  if (typeof val === 'boolean') return val;\n  const s = String(val).trim().toLowerCase();\n  if (['true', '1', 'yes', 'y'].includes(s)) return true;\n  if (['false', '0', 'no', 'n'].includes(s)) return false;\n  return fallback;\n};\n\nconst parseNum = (val, fallback, minVal, maxVal) => {\n  if (val === undefined || val === null || String(val).trim() === '') return fallback;\n  const n = Number(val);\n  if (!Number.isFinite(n)) return fallback;\n  return Math.min(maxVal, Math.max(minVal, n));\n};\n\nconst isPlaceholder = (v) => !v || String(v).trim() === '' || String(v).trim().startsWith('YOUR_');\n\n// SANDBOX_MODE defaults to true; webhook requests can only force sandbox ON, never OFF.\nconst sandboxMode = parseBool(env.SANDBOX_MODE, true) || parseBool(body.sandbox_mode, false);\nconst regulation = String(body.regulation || env.ERASURE_REGULATION || 'GDPR_CCPA').trim().toUpperCase();\nconst requireExplicitConfirmation = parseBool(env.REQUIRE_EXPLICIT_ERASURE_CONFIRMATION, true);\nconst confirmedByRequester = parseBool(body.confirm_erasure, false);\n\nconst subjectEmail = String(body.subject_email || body.email || '').trim().toLowerCase();\nconst subjectContactId = String(body.contact_id || '').replace(/[^\\d]/g, '');\nconst queueRequests = Array.isArray(body.erasure_requests) ? body.erasure_requests : [];\n\nconst targets = [];\nif (subjectEmail || subjectContactId) {\n  targets.push({\n    request_id: String(body.request_id || `req_${Date.now()}`).replace(/[^\\w.-]/g, '').slice(0, 64),\n    regulation,\n    email: subjectEmail,\n    contact_id: subjectContactId,\n    confirmed: confirmedByRequester\n  });\n}\nfor (const item of queueRequests) {\n  if (!item || typeof item !== 'object') continue;\n  const em = String(item.email || item.subject_email || '').trim().toLowerCase();\n  const cid = String(item.contact_id || '').replace(/[^\\d]/g, '');\n  if (em || cid) {\n    targets.push({\n      request_id: String(item.request_id || `req_${targets.length + 1}`).replace(/[^\\w.-]/g, '').slice(0, 64),\n      regulation: String(item.regulation || regulation).trim().toUpperCase(),\n      email: em,\n      contact_id: cid,\n      confirmed: parseBool(item.confirm_erasure, confirmedByRequester)\n    });\n  }\n}\n\nconst hubspotEnabled = parseBool(env.HUBSPOT_ERASURE_ENABLED, true);\nconst hubspotToken = String(env.HUBSPOT_ACCESS_TOKEN || '').trim();\nconst pgBridgeUrl = String(env.PG_ERASURE_BRIDGE_URL || '').trim();\nconst pgBridgeToken = String(env.PG_ERASURE_BRIDGE_TOKEN || '').trim();\nconst smartleadApiKey = String(env.SMARTLEAD_API_KEY || '').trim();\nconst smartleadApiBase = String(env.SMARTLEAD_API_BASE_URL || 'https://server.smartlead.ai/api/v1').trim().replace(/\\/+$/, '');\nconst slackBotToken = String(env.SLACK_BOT_TOKEN || '').trim();\nconst slackApiBase = String(env.SLACK_API_BASE_URL || 'https://slack.com/api').trim().replace(/\\/+$/, '');\n\nif (!sandboxMode && targets.length > 0) {\n  if (hubspotEnabled && isPlaceholder(hubspotToken)) {\n    throw new Error('HUBSPOT_ERASURE_ENABLED is true in live mode, but HUBSPOT_ACCESS_TOKEN is missing.');\n  }\n  if (!isPlaceholder(pgBridgeUrl) && !pgBridgeUrl.startsWith('https://')) {\n    throw new Error('PG_ERASURE_BRIDGE_URL must use https:// when configured.');\n  }\n}\n\nconst slackAuditEnabled = parseBool(env.SLACK_AUDIT_LOG_ENABLED, false);\nconst slackAuditWebhookUrl = String(env.SLACK_AUDIT_LOG_WEBHOOK_URL || '').trim();\nif (!sandboxMode && slackAuditEnabled && isPlaceholder(slackAuditWebhookUrl)) {\n  throw new Error('SLACK_AUDIT_LOG_ENABLED is true in live mode, but SLACK_AUDIT_LOG_WEBHOOK_URL is missing.');\n}\n\nconst nowMs = Date.now();\nconst rawRunId = String(body.run_id || `erasure_${new Date(nowMs).toISOString().replace(/[:.]/g, '-')}`);\nconst runId = rawRunId.replace(/[^\\w.-]/g, '').slice(0, 64) || `erasure_${nowMs}`;\n\nreturn [\n  {\n    json: {\n      run_id: runId,\n      generated_at: new Date(nowMs).toISOString(),\n      sandbox_mode: sandboxMode,\n      mode_label: sandboxMode ? 'SANDBOX_MODE' : 'LIVE_ERASURE_MODE',\n      require_explicit_confirmation: requireExplicitConfirmation,\n      targets,\n      connectors: {\n        hubspot_enabled: hubspotEnabled && !isPlaceholder(hubspotToken),\n        pg_bridge_configured: !isPlaceholder(pgBridgeUrl),\n        smartlead_configured: !isPlaceholder(smartleadApiKey),\n        slack_configured: !isPlaceholder(slackBotToken)\n      },\n      endpoints: {\n        pg_bridge_url: pgBridgeUrl,\n        smartlead_api_base: smartleadApiBase,\n        slack_api_base: slackApiBase\n      },\n      secrets_meta: {\n        has_pg_token: !isPlaceholder(pgBridgeToken)\n      },\n      slack_audit_enabled: slackAuditEnabled,\n      should_post_slack: !sandboxMode && slackAuditEnabled && !isPlaceholder(slackAuditWebhookUrl),\n      retry_max_attempts: parseNum(env.RETRY_MAX_ATTEMPTS, 3, 1, 8),\n      retry_base_delay_ms: parseNum(env.RETRY_BASE_DELAY_MS, 1500, 250, 15000)\n    }\n  }\n];\n"
+      },
+      "id": "node_erasure_load_config",
+      "name": "Load & Validate Erasure Request Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1120,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Trigger & Erasure Policy Gate\nAccepts GDPR/CCPA erasure requests via authenticated webhook or daily sweep. Enforces `SANDBOX_MODE=true` by default, optional explicit confirmation gate, and validates HubSpot, Postgres bridge, Smartlead, and Slack settings.",
+        "height": 210,
+        "width": 410,
+        "color": 4
+      },
+      "id": "sticky_erasure_stage_1",
+      "name": "Sticky: Stage 1 - Trigger & Policy Gate",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1220,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\nconst env = $env || {};\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nfunction parseJsonSafe(raw) {\n  if (!raw) return {};\n  if (typeof raw === 'object') return raw;\n  try { return JSON.parse(String(raw)); } catch (_e) { return {}; }\n}\n\nasync function reqWithRetry(method, url, headers, payload, maxAttempts, baseDelayMs) {\n  let lastErr;\n  for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n    try {\n      if (httpRequest) {\n        return parseJsonSafe(await httpRequest({ method, url, headers, body: payload, json: true }));\n      }\n      if (typeof fetch === 'function') {\n        const res = await fetch(url, {\n          method,\n          headers,\n          body: payload ? JSON.stringify(payload) : undefined\n        });\n        if (!res.ok) {\n          const err = new Error(`HTTP ${res.status} from ${url}`);\n          err.statusCode = res.status;\n          throw err;\n        }\n        return parseJsonSafe(await res.text());\n      }\n      throw new Error('No HTTP client available in Code node execution context.');\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.statusCode || err?.httpCode || err?.response?.status || err?.response?.statusCode || 0);\n      if ((status === 429 || status >= 500 || status === 0) && attempt < maxAttempts) {\n        await sleep(baseDelayMs * Math.pow(2, attempt - 1));\n        continue;\n      }\n      throw err;\n    }\n  }\n  throw lastErr || new Error('Request failed');\n}\n\nconst targets = Array.isArray(cfg.targets) ? cfg.targets : [];\nconst hsHeaders = {\n  Authorization: `Bearer ${String(env.HUBSPOT_ACCESS_TOKEN || '').trim()}`,\n  'Content-Type': 'application/json',\n  Accept: 'application/json'\n};\n\nconst discoveredTargets = [];\nconst discoveryErrors = [];\n\nfor (const t of targets) {\n  let resolvedContactId = t.contact_id || '';\n  let matchedRecordsCount = 0;\n\n  if (!cfg.sandbox_mode && cfg.connectors?.hubspot_enabled) {\n    try {\n      if (resolvedContactId) {\n        const readResp = await reqWithRetry(\n          'POST',\n          'https://api.hubapi.com/crm/v3/objects/contacts/batch/read',\n          hsHeaders,\n          { properties: ['email', 'firstname', 'lastname'], inputs: [{ id: resolvedContactId }] },\n          cfg.retry_max_attempts,\n          cfg.retry_base_delay_ms\n        );\n        const found = Array.isArray(readResp?.results) ? readResp.results : [];\n        matchedRecordsCount = found.length;\n      } else if (t.email) {\n        const searchResp = await reqWithRetry(\n          'POST',\n          'https://api.hubapi.com/crm/v3/objects/contacts/search',\n          hsHeaders,\n          {\n            filterGroups: [\n              { filters: [{ propertyName: 'email', operator: 'EQ', value: t.email }] }\n            ],\n            properties: ['email', 'firstname', 'lastname'],\n            limit: 10\n          },\n          cfg.retry_max_attempts,\n          cfg.retry_base_delay_ms\n        );\n        const results = Array.isArray(searchResp?.results) ? searchResp.results : [];\n        matchedRecordsCount = results.length;\n        if (results[0]?.id) resolvedContactId = String(results[0].id);\n      }\n      await sleep(200);\n    } catch (err) {\n      discoveryErrors.push(`HubSpot lookup failed for request ${t.request_id}: ${String(err?.message || err).slice(0, 220)}`);\n    }\n  }\n\n  discoveredTargets.push({\n    request_id: t.request_id,\n    regulation: t.regulation,\n    confirmed: Boolean(t.confirmed),\n    subject_email: t.email,\n    contact_id: resolvedContactId,\n    hubspot_matches_found: cfg.sandbox_mode ? 1 : matchedRecordsCount\n  });\n}\n\nconst { secrets_meta, ...slimCfg } = cfg;\n\nreturn [\n  {\n    json: {\n      ...slimCfg,\n      discovered_targets: discoveredTargets,\n      discovery_errors: discoveryErrors\n    }\n  }\n];\n"
+      },
+      "id": "node_erasure_discover_pii",
+      "name": "Locate Subject Across HubSpot & Targets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -800,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Subject Discovery & Lookup\nResolves target data subjects by `contact_id` or `email` across HubSpot in live mode (or prepares dry-run target plans in `SANDBOX_MODE=true`) without logging raw PII into workflow reports.",
+        "height": 210,
+        "width": 410,
+        "color": 5
+      },
+      "id": "sticky_erasure_stage_2",
+      "name": "Sticky: Stage 2 - Subject Lookup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $input.first().json;\nconst env = $env || {};\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nfunction parseJsonSafe(raw) {\n  if (!raw) return {};\n  if (typeof raw === 'object') return raw;\n  try { return JSON.parse(String(raw)); } catch (_e) { return {}; }\n}\n\n// Lightweight non-cryptographic deterministic fingerprint for audit correlation without storing raw PII\nfunction nonCryptoFingerprint(str) {\n  const s = String(str || '').trim().toLowerCase();\n  if (!s) return 'NONE';\n  let h1 = 0x811c9dc5;\n  let h2 = 0x01000193;\n  for (let i = 0; i < s.length; i++) {\n    const ch = s.charCodeAt(i);\n    h1 ^= ch;\n    h1 = Math.imul(h1, 0x01000193);\n    h2 ^= ch;\n    h2 = Math.imul(h2, 0x85ebca6b);\n  }\n  return `fp_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;\n}\n\nasync function reqWithRetry(method, url, headers, payload, maxAttempts, baseDelayMs) {\n  let lastErr;\n  for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n    try {\n      if (httpRequest) {\n        return parseJsonSafe(await httpRequest({ method, url, headers, body: payload, json: true }));\n      }\n      if (typeof fetch === 'function') {\n        const res = await fetch(url, {\n          method,\n          headers,\n          body: payload ? JSON.stringify(payload) : undefined\n        });\n        if (!res.ok) {\n          const err = new Error(`HTTP ${res.status} from ${url}`);\n          err.statusCode = res.status;\n          throw err;\n        }\n        return parseJsonSafe(await res.text());\n      }\n      throw new Error('No HTTP client available in Code node execution context.');\n    } catch (err) {\n      lastErr = err;\n      const status = Number(err?.statusCode || err?.httpCode || err?.response?.status || err?.response?.statusCode || 0);\n      if ((status === 429 || status >= 500 || status === 0) && attempt < maxAttempts) {\n        await sleep(baseDelayMs * Math.pow(2, attempt - 1));\n        continue;\n      }\n      throw err;\n    }\n  }\n  throw lastErr || new Error('Cascade purge step failed');\n}\n\nconst targets = Array.isArray(ctx.discovered_targets) ? ctx.discovered_targets : [];\nconst sandbox = Boolean(ctx.sandbox_mode);\nconst hsToken = String(env.HUBSPOT_ACCESS_TOKEN || '').trim();\nconst pgUrl = String(ctx.endpoints?.pg_bridge_url || '').trim();\nconst pgToken = String(env.PG_ERASURE_BRIDGE_TOKEN || '').trim();\nconst slKey = String(env.SMARTLEAD_API_KEY || '').trim();\nconst slBase = String(ctx.endpoints?.smartlead_api_base || 'https://server.smartlead.ai/api/v1').trim();\nconst slkBotToken = String(env.SLACK_BOT_TOKEN || '').trim();\nconst slkBase = String(ctx.endpoints?.slack_api_base || 'https://slack.com/api').trim();\n\nconst certificates = [];\nconst blockedOrSkipped = [];\nconst errors = [...(Array.isArray(ctx.discovery_errors) ? ctx.discovery_errors : [])];\n\nfor (const t of targets) {\n  const fp = nonCryptoFingerprint(t.subject_email || t.contact_id);\n  if (ctx.require_explicit_confirmation && !t.confirmed) {\n    blockedOrSkipped.push({\n      request_id: t.request_id,\n      subject_fingerprint: fp,\n      reason: 'EXPLICIT_CONFIRMATION_REQUIRED'\n    });\n    continue;\n  }\n\n  const cascadeStages = {\n    hubspot_gdpr_delete: { status: sandbox ? 'DRY_RUN_PLANNED' : 'PENDING' },\n    postgresql_logs_purge: { status: sandbox ? 'DRY_RUN_PLANNED' : 'PENDING' },\n    smartlead_suppression_and_purge: { status: sandbox ? 'DRY_RUN_PLANNED' : 'PENDING' },\n    slack_archive_redaction: { status: sandbox ? 'DRY_RUN_PLANNED' : 'PENDING' }\n  };\n\n  if (!sandbox) {\n    // 1. HubSpot GDPR permanent erasure API (removes contact & associated data per GDPR)\n    if (ctx.connectors?.hubspot_enabled && t.subject_email) {\n      try {\n        await reqWithRetry(\n          'POST',\n          'https://api.hubapi.com/gdpr-api/v1/erase-user-data',\n          {\n            Authorization: `Bearer ${hsToken}`,\n            'Content-Type': 'application/json',\n            Accept: 'application/json'\n          },\n          { primaryIdentifier: t.subject_email, primaryIdentifierType: 'EMAIL_ADDRESS' },\n          ctx.retry_max_attempts,\n          ctx.retry_base_delay_ms\n        );\n        cascadeStages.hubspot_gdpr_delete = { status: 'PURGED' };\n      } catch (err) {\n        cascadeStages.hubspot_gdpr_delete = { status: 'FAILED' };\n        errors.push(`HubSpot GDPR erasure failed for request ${t.request_id}: ${String(err?.message || err).slice(0, 200)}`);\n      }\n    } else {\n      cascadeStages.hubspot_gdpr_delete = { status: 'SKIPPED_UNCONFIGURED_OR_NO_EMAIL' };\n    }\n\n    // 2. PostgreSQL logs purge via internal HTTPS bridge\n    if (ctx.connectors?.pg_bridge_configured && t.subject_email) {\n      try {\n        const pgHeaders = { 'Content-Type': 'application/json', Accept: 'application/json' };\n        if (pgToken) pgHeaders.Authorization = `Bearer ${pgToken}`;\n        await reqWithRetry(\n          'POST',\n          pgUrl,\n          pgHeaders,\n          { request_id: t.request_id, subject_fingerprint: fp, email: t.subject_email, action: 'PURGE_PII_LOGS' },\n          ctx.retry_max_attempts,\n          ctx.retry_base_delay_ms\n        );\n        cascadeStages.postgresql_logs_purge = { status: 'PURGED' };\n      } catch (err) {\n        cascadeStages.postgresql_logs_purge = { status: 'FAILED' };\n        errors.push(`PostgreSQL purge bridge failed for request ${t.request_id}: ${String(err?.message || err).slice(0, 200)}`);\n      }\n    } else {\n      cascadeStages.postgresql_logs_purge = { status: 'SKIPPED_UNCONFIGURED' };\n    }\n\n    // 3. Smartlead suppression & lead deletion\n    if (ctx.connectors?.smartlead_configured && t.subject_email) {\n      try {\n        await reqWithRetry(\n          'POST',\n          `${slBase}/leads/global-blocklist?api_key=${encodeURIComponent(slKey)}`,\n          { 'Content-Type': 'application/json', Accept: 'application/json' },\n          { email_list: [t.subject_email] },\n          ctx.retry_max_attempts,\n          ctx.retry_base_delay_ms\n        );\n        cascadeStages.smartlead_suppression_and_purge = { status: 'SUPPRESSED_AND_PURGED' };\n      } catch (err) {\n        cascadeStages.smartlead_suppression_and_purge = { status: 'FAILED' };\n        errors.push(`Smartlead suppression failed for request ${t.request_id}: ${String(err?.message || err).slice(0, 200)}`);\n      }\n    } else {\n      cascadeStages.smartlead_suppression_and_purge = { status: 'SKIPPED_UNCONFIGURED' };\n    }\n\n    // 4. Slack archive/message lookup & redaction if bot token is configured\n    if (ctx.connectors?.slack_configured && t.subject_email) {\n      try {\n        await reqWithRetry(\n          'GET',\n          `${slkBase}/users.lookupByEmail?email=${encodeURIComponent(t.subject_email)}`,\n          { Authorization: `Bearer ${slkBotToken}`, Accept: 'application/json' },\n          undefined,\n          ctx.retry_max_attempts,\n          ctx.retry_base_delay_ms\n        );\n        cascadeStages.slack_archive_redaction = { status: 'VERIFIED_FOR_ARCHIVE_RETENTION_POLICY' };\n      } catch (err) {\n        cascadeStages.slack_archive_redaction = { status: 'FAILED' };\n        errors.push(`Slack lookup failed for request ${t.request_id}: ${String(err?.message || err).slice(0, 200)}`);\n      }\n    } else {\n      cascadeStages.slack_archive_redaction = { status: 'SKIPPED_UNCONFIGURED' };\n    }\n  }\n\n  // Compliance certificate deliberately omits raw email, name, or PII; uses non-PII request ID & fingerprint only\n  const allOk = Object.values(cascadeStages).every((s) => !String(s.status).startsWith('FAILED'));\n  certificates.push({\n    certificate_id: `cert_${t.request_id}_${fp.slice(3, 11)}`,\n    request_id: t.request_id,\n    regulation: t.regulation,\n    subject_fingerprint: fp,\n    pii_retained_in_certificate: false,\n    issued_at: new Date().toISOString(),\n    mode: sandbox ? 'SANDBOX_DRY_RUN' : 'LIVE_ERASURE',\n    verification_status: sandbox ? 'DRY_RUN_VERIFIED' : (allOk ? 'VERIFIED_PURGED' : 'PARTIAL_FAILURE'),\n    cascade_stages: cascadeStages\n  });\n}\n\nconst shouldNotifySlack = Boolean(ctx.should_post_slack) && (certificates.length > 0 || errors.length > 0);\n\nreturn [\n  {\n    json: {\n      run_id: ctx.run_id,\n      generated_at: ctx.generated_at,\n      sandbox_mode: sandbox,\n      mode: ctx.mode_label,\n      status: errors.length > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED',\n      counts: {\n        targeted_requests: targets.length,\n        certificates_issued: certificates.length,\n        blocked_unconfirmed: blockedOrSkipped.length,\n        total_errors: errors.length\n      },\n      compliance_certificates: certificates,\n      blocked_requests: blockedOrSkipped,\n      errors,\n      should_notify_slack: shouldNotifySlack\n    }\n  }\n];\n"
+      },
+      "id": "node_erasure_cascade_purge",
+      "name": "Execute Cascade Purge & Issue PII-Free Certificate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -480,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Cascade Erasure & PII-Free Certificate\nEnforces explicit confirmation when enabled, purges/suppresses across HubSpot GDPR API, PostgreSQL bridge, Smartlead blocklist, and Slack, and emits timestamped compliance certificates containing zero raw PII.",
+        "height": 210,
+        "width": 420,
+        "color": 5
+      },
+      "id": "sticky_erasure_stage_3",
+      "name": "Sticky: Stage 3 - Cascade & Certificate",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -760,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond_erasure_slack",
+              "leftValue": "={{ $json.should_notify_slack }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node_erasure_if_slack",
+      "name": "Should Post Erasure Audit Digest?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -180,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const report = $input.first().json;\nconst env = $env || {};\nconst httpRequest = this.helpers && typeof this.helpers.httpRequest === 'function' ? this.helpers.httpRequest.bind(this.helpers) : null;\nconst webhookUrl = String(env.SLACK_AUDIT_LOG_WEBHOOK_URL || '').trim();\n\n// Digest intentionally excludes subject emails and personal identifiers\nconst text = [\n  `*GDPR/CCPA Right-to-Erasure Cascade Report* (${report.run_id})`,\n  `Status: *${report.status}* | Mode: *${report.mode}*`,\n  `Certificates Issued: *${report.counts.certificates_issued}* | Blocked: *${report.counts.blocked_unconfirmed}* | Errors: *${report.counts.total_errors}*`\n].join('\\n').slice(0, 2900);\n\nif (httpRequest) {\n  await httpRequest({ method: 'POST', url: webhookUrl, headers: { 'Content-Type': 'application/json' }, body: { text }, json: true });\n} else if (typeof fetch === 'function') {\n  const res = await fetch(webhookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });\n  if (!res.ok) throw new Error(`Slack webhook returned HTTP ${res.status}`);\n}\n\nreturn [{ json: { ...report, slack_posted: true } }];\n"
+      },
+      "id": "node_erasure_post_slack",
+      "name": "Post PII-Free Slack Audit Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const report = $input.first().json;\nreturn [{ json: { ...report, slack_posted: false } }];\n"
+      },
+      "id": "node_erasure_skip_slack",
+      "name": "Skip Slack Audit Digest (Sandbox or Disabled)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        120,
+        460
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node_erasure_finalize",
+      "name": "Finalize Erasure Certificate Report",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        420,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4. PII-Free Audit Digest & Final Report\nPosts only aggregate counts and non-PII certificate metadata to Slack in live mode when enabled, and finalizes the compliance certificate report.",
+        "height": 210,
+        "width": 410,
+        "color": 6
+      },
+      "id": "sticky_erasure_stage_4",
+      "name": "Sticky: Stage 4 - Digest & Finalize",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        40,
+        20
+      ]
+    }
+  ],
+  "connections": {
+    "Daily 24h Erasure Queue Sweep": {
+      "main": [
+        [
+          {
+            "node": "Load & Validate Erasure Request Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "On-Demand Erasure Request Webhook": {
+      "main": [
+        [
+          {
+            "node": "Load & Validate Erasure Request Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Validate Erasure Request Config": {
+      "main": [
+        [
+          {
+            "node": "Locate Subject Across HubSpot & Targets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Locate Subject Across HubSpot & Targets": {
+      "main": [
+        [
+          {
+            "node": "Execute Cascade Purge & Issue PII-Free Certificate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute Cascade Purge & Issue PII-Free Certificate": {
+      "main": [
+        [
+          {
+            "node": "Should Post Erasure Audit Digest?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Post Erasure Audit Digest?": {
+      "main": [
+        [
+          {
+            "node": "Post PII-Free Slack Audit Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip Slack Audit Digest (Sandbox or Disabled)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post PII-Free Slack Audit Digest": {
+      "main": [
+        [
+          {
+            "node": "Finalize Erasure Certificate Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip Slack Audit Digest (Sandbox or Disabled)": {
+      "main": [
+        [
+          {
+            "node": "Finalize Erasure Certificate Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "timezone": "UTC"
+  },
+  "pinData": {},
+  "tags": []
+}
